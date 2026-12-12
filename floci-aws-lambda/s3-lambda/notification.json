@@ -1,0 +1,9 @@
+{
+  "LambdaFunctionConfigurations": [
+    {
+      "Id": "bucket1-to-lambda",
+      "LambdaFunctionArn": "arn:aws:lambda:us-east-1:000000000000:function:s3-lambda",
+      "Events": ["s3:ObjectCreated:*"]
+    }
+  ]
+}
