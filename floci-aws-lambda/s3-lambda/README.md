@@ -3,11 +3,12 @@
 
 In this exercise, uploading an object to `bucket1` triggers an AWS Lambda function (`s3-lambda`) running in Floci, which reads the object and writes it under the same key into `bucket2`.
 
-```text
-bucket1 ---(s3:ObjectCreated:Put)---> s3-lambda ---(GetObject / PutObject)---> bucket2
+```mermaid
+flowchart LR
+    B1["bucket1"] -- "s3:ObjectCreated:Put" --> L["s3-lambda"]
+    L -- "GetObject / PutObject" --> B2["bucket2"]
 
 ```
-
 ## Prerequisites & Environment
 
 * Floci running locally
