@@ -8,6 +8,7 @@
 					"Service":"s3.amazonaws.com"
 				},
 			"Action":"lambda:InvokeFunction",
+			"Resource":
 			"Condition": {
 			    "ArnEquals":{
 							"aws:SourceArn":"arn:aws:s3:::bucket-1"
