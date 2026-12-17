@@ -1,0 +1,18 @@
+{
+	"Version":"2012-10-17",
+	"Statement": [
+		{
+		  "Sid":"AllowS3InvokeLambdaWriter",
+			"Effect":"Allow",
+			"Principal": {
+					"Service":"s3.amazonaws.com"
+				},
+			"Action":"lambda:InvokeFunction",
+			"Condition": {
+			    "ArnEquals":{
+							"aws:SourceArn":"arn:aws:s3:::bucket-1"
+							}
+			}
+		}
+	]
+}

@@ -1,94 +1,189 @@
+# S3 → Lambda → S3 Event-Driven Architecture & IAM Lab
 
-# S3-Lambda-S3 Replication Pipeline in Floci-AWS
+End-to-end walkthrough of building an event-driven object pipeline (`bucket1` → Lambda `s3lambdas3` → `bucket2`) using **IAM identity-based policies**, **IAM role trust policies**, **Lambda resource-based policies**, and **S3 bucket event notifications** via the AWS CLI (`--profile floci`)[cite: 1, 2, 3, 4].
 
-In this exercise, uploading an object to `bucket1` triggers an AWS Lambda function (`s3-lambda`) running in Floci, which reads the object and writes it under the same key into `bucket2`.
+---
 
-```mermaid
-flowchart LR
-    B1["bucket1"] -- "s3:ObjectCreated:Put" --> L["s3-lambda"]
-    L -- "GetObject / PutObject" --> B2["bucket2"]
-
-```
-## Prerequisites & Environment
-
-* Floci running locally
-* AWS CLI
-* `bucket1` and `bucket2` created in S3
-
-## Setup Steps
-
-### 1. Write `lambda.go`
-
-Implement the Go Lambda handler (`events.S3Event`) that filters for `bucket1` and `ObjectCreated:` events, fetches the object from `bucket1`, and uploads it to `bucket2` using `aws-sdk-go-v2`.
-
-### 2. Build the Lambda Binary (`bootstrap`)
-
-Cross-compile the Go binary for Linux (`provided.al2023` custom runtime):
-
-```bash
-GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -tags lambda.norpc -o bootstrap lambda.go
-
-```
-
-### 3. Package and Deploy `s3-lambda`
-
-Zip `bootstrap` into `function.zip` and create/update `s3-lambda` on Floci (for example via `./s3-lambda.sh`), ensuring `S3_ENDPOINT` inside the Lambda environment points to Floci's container endpoint (`http://floci-lab:4566`).
-
-```bash
-zip -j function.zip bootstrap
-./s3-lambda.sh
-
-```
-
-NOTE: Since lambda function runs inside it's own container, if we keep `S3_ENDPOINT=http://localhost:4566`, 
-this would result into looking for bucket2 inside the lambda's own container when bucket2 lies inside the floci-lab-container.
+## Architecture Overview
 
 
 ```mermaid
 flowchart LR
-    subgraph LambdaContainer["Lambda Container (floci-aws-s3-lambda)"]
-        Go["s3-lambda (Go binary)"]
-        Localhost["localhost:4566 (Wrong: self)"]
-        Go -. "If S3_ENDPOINT=localhost:4566" .-> Localhost
-    end
+    B1[("S3: bucket1")]
+    S3P["s3.amazonaws.com<br/>(Service Principal)"]
+    L["Lambda: s3lambdas3<br/>(Resource-Based Policy:<br/>lambda:InvokeFunction)"]
+    R["IAM Role: lambda-writer<br/>(Identity-Based Policy:<br/>s3:GetObject, s3:PutObject)"]
+    B2[("S3: bucket2")]
 
-    subgraph FlociContainer["Floci Container (floci-lab :4566)"]
-        S3["S3 Service"]
-        B1["bucket1"]
-        B2["bucket2"]
-        S3 --- B1
-        S3 --- B2
-    end
-
-    Go -- "S3_ENDPOINT=http://floci-lab:4566 (GetObject / PutObject)" --> S3
+    B1 -->|"s3:ObjectCreated:*"| S3P
+    S3P -->|"InvokeFunction<br/>(SourceArn / SourceAccount)"| L
+    L -.->|"Assumes Role"| R
+    R -->|"s3:GetObject"| B1
+    R -->|"s3:PutObject"| B2
 ```
 
-### 4. Allow `bucket1` to Invoke `s3-lambda`
+1. **Hop 1 (S3 Event → Lambda):** An object created in `bucket1` triggers an `s3:ObjectCreated:*` notification sent by `s3.amazonaws.com` to invoke `s3lambdas3`[cite: 1, 8].
+   * **Caller:** `s3.amazonaws.com` (AWS service principal; no identity-based policy on the bucket).
+   * **Target:** Lambda function `s3lambdas3` (authorized via a **resource-based policy** allowing `lambda:InvokeFunction` with `aws:SourceArn` / `aws:SourceAccount` conditions)[cite: 1].
+2. **Hop 2 (Lambda → S3 Read & Write):** During execution, `s3lambdas3` assumes the `lambda-writer` IAM role to read the incoming object from `bucket1` (`s3:GetObject`) and write the result to `bucket2` (`s3:PutObject`)[cite: 2, 3, 4].
+   * **Caller:** `lambda-writer` IAM role (authorized via an **identity-based policy**).
+   * **Target:** `bucket1` (`s3:GetObject`) and `bucket2` (`s3:PutObject`)[cite: 2, 3].
+---
 
-Add a resource-based permission on `s3-lambda` so Amazon S3 (`s3.amazonaws.com`), scoped to `bucket1`, can call `lambda:InvokeFunction`:
+## Step-by-Step Setup & CLI Commands
+
+### 1. Create S3 Buckets from CLI
+
+Create the source bucket (`bucket1`) and destination bucket (`bucket2`)[cite: 4]:
 
 ```bash
-aws --endpoint-url http://localhost:4566 lambda add-permission \
-  --function-name s3-lambda \
-  --region us-east-1 \
-  --statement-id s3-trigger-bucket1 \
+aws --profile floci s3 mb s3://bucket1
+aws --profile floci s3 mb s3://bucket2
+
+```
+
+*(If creating in a specific region or using `s3api`, pass `--region us-east-1` or `aws s3api create-bucket`.)*
+
+---
+
+### 2. Create the IAM Role (`lambda-writer`) from CLI
+
+Create a trust policy file (`/tmp/lambda-trust-policy.json`) allowing `lambda.amazonaws.com` to assume the role:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AllowLambdaAssumeRole",
+      "Effect": "Allow",
+      "Principal": {
+        "Service": "lambda.amazonaws.com"
+      },
+      "Action": "sts:AssumeRole"
+    }
+  ]
+}
+
+```
+
+Create the IAM role and attach the trust policy:
+
+```bash
+aws --profile floci iam create-role \
+  --role-name lambda-writer \
+  --assume-role-policy-document file:///tmp/lambda-trust-policy.json
+
+```
+
+---
+
+### 3. Identity-Based Policy Structure & Creation CLI Command
+
+Identity-based policies attach to principals (users, groups, or roles) and **do not** include a `Principal` element (the attached identity is already the caller). Each statement in `"Statement"` contains:
+
+* `Sid` *(optional)*: Alphanumeric statement identifier.
+* `Effect`: `"Allow"` or `"Deny"`.
+* `Action`: Allowed or denied API actions (e.g., `s3:GetObject`, `s3:PutObject`).
+* `Resource`: Target ARNs (e.g., `arn:aws:s3:::bucket1/*`, `arn:aws:s3:::bucket2/*`).
+* `Condition` *(optional)*: Extra context constraints (`AND` logic across conditions in a statement).
+
+Initial policy JSON (`/tmp/lambda-writer-identity-policy.json`) granting `s3:PutObject` on `bucket2/*`:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "WriteObjectToBucket2",
+      "Effect": "Allow",
+      "Action": "s3:PutObject",
+      "Resource": "arn:aws:s3:::bucket2/*"
+    }
+  ]
+}
+
+```
+
+Create the customer-managed identity policy:
+
+```bash
+aws --profile floci iam create-policy \
+  --policy-name lambda-writer-identity-policy \
+  --description "Identity policy for writer-lambda" \
+  --policy-document file:///tmp/lambda-writer-identity-policy.json
+
+```
+
+---
+
+### 4. Attach the Identity Policy to `lambda-writer`
+
+Attach the managed policy ARN to the `lambda-writer` role:
+
+```bash
+aws --profile floci iam attach-role-policy \
+  --role-name lambda-writer \
+  --policy-arn arn:aws:iam::000000000000:policy/lambda-writer-identity-policy
+
+```
+
+---
+
+### 5. Build, Package, and Create the Lambda Function (`s3lambdas3`)
+
+Build your Go Lambda binary for Linux (`provided.al2023` / custom runtime bootstrap) and package it into a deployment zip:
+
+```bash
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -tags lambda.norpc -o bootstrap main.go
+zip function.zip bootstrap
+
+```
+
+Create the Lambda function and attach the `lambda-writer` execution role:
+
+```bash
+aws --profile floci lambda create-function \
+  --function-name s3lambdas3 \
+  --runtime provided.al2023 \
+  --handler bootstrap \
+  --role arn:aws:iam::000000000000:role/lambda-writer \
+  --zip-file fileb://function.zip
+
+```
+
+*(If updating an existing function's code instead of creating a new one, use `aws --profile floci lambda update-function-code --function-name s3lambdas3 --zip-file fileb://function.zip`.)*
+
+---
+
+### 6. Resource-Based Policy on Lambda & S3 Event Notification
+
+Resource-based policies attach to resources (such as a Lambda function or S3 bucket) and **require** a `Principal` element specifying who is permitted (`"Service": "s3.amazonaws.com"`, an IAM user/role ARN under `"AWS"`, or `"*"`). `Resource` is still part of the resulting policy JSON (populated automatically by `lambda add-permission` from `--function-name`), and `Effect` is `"Allow"` for statements added via `add-permission`.
+
+Add the resource-based permission allowing `bucket1` (`s3.amazonaws.com`) to invoke `s3lambdas3`:
+
+```bash
+aws --profile floci lambda add-permission \
+  --function-name s3lambdas3 \
+  --statement-id AllowBucket1Invokes3lambdas3 \
   --action lambda:InvokeFunction \
   --principal s3.amazonaws.com \
-  --source-arn arn:aws:s3:::bucket1
+  --source-arn arn:aws:s3:::bucket1 \
+  --source-account 000000000000
 
 ```
 
-### 5. Configure Bucket Notification on `bucket1`
-
-Save the notification configuration in `notification.json` targeting `s3-lambda` on `s3:ObjectCreated:Put`:
+Configure `bucket1` to emit `s3:ObjectCreated:*` notifications to `s3lambdas3` (`/tmp/bucket1-notification.json`):
 
 ```json
 {
   "LambdaFunctionConfigurations": [
     {
-      "Id": "bucket1-to-lambda",
-      "LambdaFunctionArn": "arn:aws:lambda:us-east-1:000000000000:function:s3-lambda",
-      "Events": ["s3:ObjectCreated:Put"]
+      "Id": "OnObjectCreatedInvokeLambda",
+      "LambdaFunctionArn": "arn:aws:lambda:us-east-1:000000000000:function:s3lambdas3",
+      "Events": [
+        "s3:ObjectCreated:*"
+      ]
     }
   ]
 }
@@ -98,20 +193,117 @@ Save the notification configuration in `notification.json` targeting `s3-lambda`
 Apply the notification configuration to `bucket1`:
 
 ```bash
-aws --endpoint-url http://localhost:4566 s3api put-bucket-notification-configuration \
+aws --profile floci s3api put-bucket-notification-configuration \
   --bucket bucket1 \
-  --region us-east-1 \
-  --notification-configuration file://notification.json
+  --notification-configuration file:///tmp/bucket1-notification.json
 
 ```
 
-## Verification
+---
 
-Upload a test object to `bucket1` and confirm it is copied into `bucket2`:
+### 7. Trigger the Pipeline by Uploading a File to S3
+
+Upload a test file to `bucket1` and verify it lands in `bucket2`:
 
 ```bash
-echo "hello" > test.txt
-aws --endpoint-url http://localhost:4566 s3 cp test.txt s3://bucket1/test.txt --region us-east-1
-aws --endpoint-url http://localhost:4566 s3 ls s3://bucket2/ --region us-east-1
+echo "sample payload" > /tmp/randomtxt.txt
+aws --profile floci s3 cp /tmp/randomtxt.txt s3://bucket1/randomtxt.txt
+aws --profile floci s3 ls s3://bucket2/
 
 ```
+
+---
+
+## Extra & Inspection CLI Commands Used
+
+### 1. List All Lambda Functions
+
+```bash
+aws --profile floci lambda list-functions
+
+```
+
+### 2. List All Customer-Managed (User-Maintained) IAM Policies
+
+```bash
+aws --profile floci iam list-policies --scope Local
+
+```
+
+### 3. Update a User-Defined (Customer-Managed) IAM Policy
+
+When the initial test failed with `AccessDenied` on `s3:GetObject` for `bucket1/randomtxt.txt` because `lambda-writer-identity-policy` only allowed `s3:PutObject` on `bucket2/*`, we created a new policy version (`v3`) adding `s3:GetObject` on `arn:aws:s3:::bucket1/*` and set it as default:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ReadSourceObjectFromBucket1",
+      "Effect": "Allow",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::bucket1/*"
+    },
+    {
+      "Sid": "WriteProcessedObjectToBucket2",
+      "Effect": "Allow",
+      "Action": "s3:PutObject",
+      "Resource": "arn:aws:s3:::bucket2/*"
+    }
+  ]
+}
+
+```
+
+```bash
+aws --profile floci iam create-policy-version \
+  --policy-arn arn:aws:iam::000000000000:policy/lambda-writer-identity-policy \
+  --policy-document file:///tmp/lambda-writer-policy-v3.json \
+  --set-as-default
+
+```
+
+### 4. View the Resource-Based Policy of a Lambda Function
+
+```bash
+aws --profile floci lambda get-policy --function-name s3lambdas3
+
+```
+
+### 5. Additional Inspection & Policy-Editing Commands Used
+
+```bash
+# Inspect policy metadata and a specific policy version
+aws --profile floci iam get-policy \
+  --policy-arn arn:aws:iam::000000000000:policy/lambda-writer-identity-policy
+
+aws --profile floci iam get-policy-version \
+  --policy-arn arn:aws:iam::000000000000:policy/lambda-writer-identity-policy \
+  --version-id v2
+
+# Inspect S3 bucket notification configuration on bucket1
+aws --profile floci s3api get-bucket-notification-configuration --bucket bucket1
+
+# Remove and re-add a Lambda resource-policy statement (e.g., to fix SourceArn)
+aws --profile floci lambda remove-permission \
+  --function-name s3lambdas3 \
+  --statement-id AllowBucket1Invokes3lambdas3
+
+aws --profile floci lambda add-permission \
+  --function-name s3lambdas3 \
+  --statement-id AllowBucket1Invokes3lambdas3 \
+  --action lambda:InvokeFunction \
+  --principal s3.amazonaws.com \
+  --source-arn arn:aws:s3:::bucket1 \
+  --source-account 000000000000
+
+```
+
+---
+
+## Troubleshooting
+
+* **Missing `s3:GetObject` on `lambda-writer`:** Uploading `randomtxt.txt` invoked `s3lambdas3`, but reading from `bucket1` returned `403 AccessDenied` until `s3:GetObject` on `arn:aws:s3:::bucket1/*` was added to `lambda-writer-identity-policy`.
+
+
+* **Large object (`3.4 GB` `.mkv`) & exit status `137`:** Uploading a `3.4 GB` file via multipart upload (`parts=435`) triggered `s3lambdas3`, and the Lambda worker container exited with status `137` (`SIGKILL` = `128 + 9`), pointing to memory pressure / OOM when handling large objects in memory rather than streaming chunks (`io.Copy`).
